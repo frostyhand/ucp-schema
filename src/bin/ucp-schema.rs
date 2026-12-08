@@ -9,10 +9,10 @@ use clap::{Parser, Subcommand};
 use ucp_schema::{
     bundle_refs, bundle_refs_with_url_mapping, compose_from_payload, compose_schema,
     detect_direction, extract_capabilities, extract_capabilities_from_profile,
-    extract_jsonrpc_payload, generate_openapi, generate_types, is_url, lint, load_schema,
-    load_schema_auto, load_schema_str, resolve, select_operation_schema, validate, CodegenError,
-    ComposeError, DetectedDirection, Direction, FileStatus, GenerateOpenApiOptions,
-    GenerateTypesOptions, ResolveError, ResolveOptions, SchemaBaseConfig, ValidateError,
+    extract_jsonrpc_payload, generate_openapi, generate_types, lint, load_schema, load_schema_auto,
+    load_schema_str, resolve, select_operation_schema, validate, CodegenError, ComposeError,
+    DetectedDirection, Direction, FileStatus, GenerateOpenApiOptions, GenerateTypesOptions,
+    ResolveError, ResolveOptions, SchemaBaseConfig, ValidateError,
 };
 
 /// Errors with associated CLI exit codes.
@@ -76,7 +76,7 @@ fn determine_direction(
 }
 
 #[cfg(feature = "remote")]
-use ucp_schema::bundle_refs_remote;
+use ucp_schema::{bundle_refs_remote, is_url};
 
 #[derive(Parser)]
 #[command(name = "ucp-schema")]
