@@ -199,36 +199,32 @@ fn collect_files_recursive(
 //
 // UCP resolution (annotations, monotonicity, strict-closing) must see through
 // external `$ref`s, so bundling materializes them. Reference *semantics* —
-// base URIs, lexical scope, fragments, cycle identity — are delegated to
-// `jsonschema::dereference`, which is tested against the official JSON Schema
-// suite. Around it run four local passes covering what upstream cannot do:
+// base URIs, lexical scope, fragments, cycle identity, Draft 2020-12 `$ref`
+// siblings, and skipping instance data (`const`/`enum`/`default`/`examples`)
+// — are delegated to `jsonschema::dereference`, which is tested against the
+// official JSON Schema suite. Around it run three UCP-specific passes:
 //
-//   1. mask_instance_refs — hide `$ref`-shaped payload inside instance data
-//      (`const`/`enum`/`default`/`examples`) from upstream, which walks those
-//      positions as if they were schemas; restored byte-identically at the
-//      end. Removable if upstream stops traversing instance data;
-//   2. hoist_ref_siblings — Draft 2020-12 evaluates `$ref` siblings
-//      conjunctively, upstream dereference drops them; hoisting makes the
-//      conjunction structural. Removable if upstream preserves siblings;
-//   3. crawl_external_refs — upstream resolves lazily-discovered refs only
-//      at registry-build time; pre-crawl the transitive document closure so
-//      every resource is present up front. Removable if upstream retrieves
-//      transitively;
-//   4. collapse_and_strip — re-merge the hoisted one-branch conjunctions
-//      unless a constraint genuinely conflicts, and shed `$id`/`$schema`
-//      from materialized copies no retained ref needs (Draft 2020-12 §8.1.1
-//      forbids `$schema` outside a resource root).
+//   1. crawl_external_refs — upstream resolves lazily-discovered refs only
+//      at registry-build time and only inside Draft 2020-12 subschemas;
+//      pre-crawl the transitive document closure (including UCP custom
+//      carriers) so every resource is present up front;
+//   2. dereference_custom_carriers — upstream `dereference` strictly follows
+//      Draft 2020-12 subschema keywords (`draft.subresources_of`), so it leaves
+//      subschemas nested under UCP's custom container keys (e.g.
+//      `$defs/<name>/platform_schema`, `embedded.methods.<m>.result.schema`)
+//      untouched; walk unknown-keyword branches and delegate each discovered
+//      subschema root back to `jsonschema::dereference` against the same
+//      registry;
+//   3. collapse_and_strip — re-merge single-branch `allOf` wrappers produced
+//      for `$ref` siblings (such as `ucp_request`/`ucp_response` annotations)
+//      unless a constraint genuinely conflicts, and shed `$id`/`$schema` from
+//      materialized copies no retained ref needs (Draft 2020-12 §8.1.1 forbids
+//      `$schema` outside a resource root).
 //
 // Cycles need no local handling: dereference retains them as `$ref`s inside
 // an embedded resource copy that keeps its `$id`, so `#` keeps denoting the
 // resource it was written in.
 // ---------------------------------------------------------------------------
-
-/// Sentinel used to hide `$ref` keys inside instance data from upstream
-/// dereference. Reserved everywhere in input documents: the final unmask is
-/// a blind whole-tree rename, so any pre-existing key with this name would
-/// silently become `$ref` in the output.
-const INSTANCE_REF_SENTINEL: &str = "__ucp_instance_ref__";
 
 /// Keywords whose values are instance data, not subschemas.
 pub(crate) const INSTANCE_DATA_KEYWORDS: &[&str] = &["const", "enum", "default", "examples"];
@@ -288,8 +284,7 @@ impl UcpRetriever {
     /// refs *it* declares (resolved against its `$id`) map back to its
     /// directory.
     fn load_and_learn(&self, path: &Path) -> Result<Value, ResolveError> {
-        let mut doc = load_schema(path)?;
-        prepare_document(&mut doc)?;
+        let doc = load_schema(path)?;
         if let (Some(id), Some(dir)) = (doc.get("$id").and_then(Value::as_str), path.parent()) {
             if let Some((id_dir, _)) = id.rsplit_once('/') {
                 let mut prefixes = self.prefixes.lock().expect("retriever mutex poisoned");
@@ -361,9 +356,7 @@ impl jsonschema::Retrieve for UcpRetriever {
         // 4. Remote fetch, when built with the `remote` feature.
         #[cfg(feature = "remote")]
         if is_url(uri) {
-            let mut doc = fetch_remote(uri, self.remote_docs.as_ref())?;
-            prepare_document(&mut doc)?;
-            return Ok(doc);
+            return Ok(fetch_remote(uri, self.remote_docs.as_ref())?);
         }
         Err(format!("cannot retrieve schema resource: {uri}").into())
     }
@@ -640,8 +633,7 @@ fn flatten_with(
     #[cfg(feature = "remote")] remote_docs: Option<RemoteDocs>,
 ) -> Result<(), ResolveError> {
     // Work on a copy: the input must stay untouched on any error path.
-    let mut work = schema.clone();
-    prepare_document(&mut work)?;
+    let work = schema.clone();
 
     let mut prefixes = Vec::new();
     if let (Some(id), Some(dir)) = (work.get("$id").and_then(Value::as_str), &base_dir) {
@@ -663,9 +655,9 @@ fn flatten_with(
     // present up front.
     let resources = crawl_external_refs(&work, &base_uri, &retriever)?;
     let mut builder = jsonschema::Registry::new();
-    for (uri, doc) in resources {
+    for (uri, doc) in &resources {
         builder = builder
-            .add(&uri, jsonschema::Resource::from_contents(doc))
+            .add(uri, jsonschema::Resource::from_contents(doc.clone()))
             .map_err(|e| ResolveError::BundleError {
                 message: format!("invalid schema resource {uri}: {e}"),
             })?;
@@ -674,115 +666,370 @@ fn flatten_with(
         message: format!("building schema registry: {e}"),
     })?;
     let mut flat = jsonschema::options()
-        .with_base_uri(base_uri)
+        .with_base_uri(base_uri.clone())
         .with_registry(&registry)
         .dereference(&work)
         .map_err(|e| ResolveError::BundleError {
             message: format!("failed to bundle schema: {e}"),
         })?;
 
+    // Upstream `dereference` strictly follows Draft 2020-12 subschema keywords
+    // and leaves subschemas nested under UCP's custom container keys (e.g.
+    // `$defs/<capability>/platform_schema`, `embedded.methods.<m>.result.schema`)
+    // untouched. Dereference those unknown-keyword carriers against the same
+    // resource closure without touching already-visited standard subschemas
+    // (whose remaining `$ref`s are intentionally retained cycle back-edges).
+    let root_base = flat
+        .get("$id")
+        .and_then(Value::as_str)
+        .unwrap_or(&base_uri)
+        .split('#')
+        .next()
+        .unwrap_or(&base_uri)
+        .to_string();
+    dereference_custom_carriers(&mut flat, &root_base, &resources, 0)?;
+
     let _ = collapse_and_strip(&mut flat, true);
-    unmask_instance_refs(&mut flat);
     *schema = flat;
     Ok(())
 }
 
-/// Prepare a document for the pipeline. Every document — the root and every
-/// fetched reference — passes through here exactly once, so the two
-/// protections upstream dereference lacks are structural, not per-call-site:
-/// instance-data `$ref`s are masked and `$ref` siblings are hoisted. A
-/// future document source that skips this function cannot exist without
-/// also skipping retrieval.
-fn prepare_document(doc: &mut Value) -> Result<(), ResolveError> {
-    mask_instance_refs(doc)?;
-    hoist_ref_siblings(doc);
-    Ok(())
+/// Standard JSON Schema keywords whose child value is a single subschema.
+const SUBSCHEMA_KEYWORDS: &[&str] = &[
+    "additionalProperties",
+    "items",
+    "additionalItems",
+    "contains",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "propertyNames",
+    "not",
+    "if",
+    "then",
+    "else",
+    "contentSchema",
+];
+
+/// Standard JSON Schema keywords whose child value is an array of subschemas.
+const SUBSCHEMA_ARRAY_KEYWORDS: &[&str] = &["allOf", "anyOf", "oneOf", "prefixItems"];
+
+/// Standard JSON Schema keywords whose child object maps names to subschemas.
+const SUBSCHEMA_MAP_KEYWORDS: &[&str] = &[
+    "$defs",
+    "definitions",
+    "properties",
+    "patternProperties",
+    "dependentSchemas",
+];
+
+/// Maximum recursion depth for nested custom carriers (guards against
+/// pathological self-referencing unknown-keyword chains).
+const MAX_CUSTOM_CARRIER_DEPTH: usize = 64;
+
+/// True when `obj` looks like a JSON Schema entry point (carries `$ref` or any
+/// standard subschema-carrying keyword) rather than a pure wrapper map like
+/// `embedded` → `methods` → `<name>` → `result`.
+fn is_schema_entry_point(obj: &Map<String, Value>) -> bool {
+    obj.contains_key("$ref")
+        || obj.keys().any(|k| {
+            let k = k.as_str();
+            SUBSCHEMA_KEYWORDS.contains(&k)
+                || SUBSCHEMA_ARRAY_KEYWORDS.contains(&k)
+                || SUBSCHEMA_MAP_KEYWORDS.contains(&k)
+        })
 }
 
-/// Rename `$ref` keys inside instance-data subtrees so no resolver touches
-/// them. Restored verbatim by [`unmask_instance_refs`] on the final output
-/// (fetched documents inline into it, so their masks unwind there too).
-///
-/// Rejects the sentinel name anywhere in the document first — schema or
-/// instance position, root or fetched — because the final unmask is a blind
-/// whole-tree rename.
-fn mask_instance_refs(schema: &mut Value) -> Result<(), ResolveError> {
-    fn reject_sentinels(value: &Value) -> Result<(), ResolveError> {
-        match value {
-            Value::Object(obj) => {
-                if obj.contains_key(INSTANCE_REF_SENTINEL) {
-                    return Err(ResolveError::BundleError {
-                        message: format!("reserved member name: {INSTANCE_REF_SENTINEL}"),
-                    });
+/// Percent-encode RFC 6901 JSON Pointer segments for use in a URI fragment.
+fn encode_pointer_fragment(segments: &[String]) -> String {
+    let mut out = String::new();
+    for seg in segments {
+        out.push('/');
+        for byte in seg.bytes() {
+            match byte {
+                b'~' => out.push_str("~0"),
+                b'/' => out.push_str("~1"),
+                b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'.'
+                | b'_'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+                | b'@' => {
+                    out.push(byte as char);
                 }
-                obj.values().try_for_each(reject_sentinels)
+                _ => {
+                    use std::fmt::Write;
+                    let _ = write!(out, "%{byte:02X}");
+                }
             }
-            Value::Array(arr) => arr.iter().try_for_each(reject_sentinels),
-            _ => Ok(()),
+        }
+    }
+    out
+}
+
+/// Build a registry containing all crawled external resources plus the
+/// enclosing schema document at `enclosing_base` so both relative external
+/// `$ref`s and `#/...` internal pointers resolve inside custom UCP carriers.
+fn build_carrier_registry(
+    enclosing_base: &str,
+    enclosing_doc: &Value,
+    resources: &[(String, Value)],
+) -> Result<jsonschema::Registry<'static>, ResolveError> {
+    let mut builder = jsonschema::Registry::new();
+    for (uri, doc) in resources {
+        if uri == enclosing_base {
+            continue;
+        }
+        builder = builder
+            .add(uri, jsonschema::Resource::from_contents(doc.clone()))
+            .map_err(|e| ResolveError::BundleError {
+                message: format!("invalid schema resource {uri}: {e}"),
+            })?;
+    }
+    builder = builder
+        .add(
+            enclosing_base,
+            jsonschema::Resource::from_contents(enclosing_doc.clone()),
+        )
+        .map_err(|e| ResolveError::BundleError {
+            message: format!("invalid schema resource {enclosing_base}: {e}"),
+        })?;
+    builder.prepare().map_err(|e| ResolveError::BundleError {
+        message: format!("building schema registry: {e}"),
+    })
+}
+
+/// Walk a schema already processed by `jsonschema::dereference`, leaving
+/// standard subschema positions untouched (preserving cyclic back-edges) while
+/// delegating any subschema discovered under an unknown/custom UCP keyword back
+/// to `jsonschema::dereference`.
+fn dereference_custom_carriers(
+    root: &mut Value,
+    enclosing_base: &str,
+    resources: &[(String, Value)],
+    depth: usize,
+) -> Result<(), ResolveError> {
+    if depth >= MAX_CUSTOM_CARRIER_DEPTH {
+        return Ok(());
+    }
+    let snapshot = root.clone();
+    let mut carrier_registry: Option<jsonschema::Registry<'static>> = None;
+    let mut path = Vec::new();
+    walk_visited_schema(
+        root,
+        true,
+        enclosing_base,
+        &snapshot,
+        resources,
+        &mut carrier_registry,
+        &mut path,
+        depth,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_visited_schema(
+    node: &mut Value,
+    is_resource_root: bool,
+    enclosing_base: &str,
+    enclosing_doc: &Value,
+    resources: &[(String, Value)],
+    carrier_registry: &mut Option<jsonschema::Registry<'static>>,
+    path: &mut Vec<String>,
+    depth: usize,
+) -> Result<(), ResolveError> {
+    let Value::Object(obj) = node else {
+        return Ok(());
+    };
+    // An embedded resource with its own `$id` becomes the new enclosing base
+    // for any custom carriers beneath it.
+    if !is_resource_root {
+        if let Some(embedded_id) = obj
+            .get("$id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.split('#').next())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        {
+            return dereference_custom_carriers(node, &embedded_id, resources, depth + 1);
         }
     }
 
-    /// Rebuild objects in place so member order is preserved exactly:
-    /// instance data must round-trip byte-equivalent (JSON object equality
-    /// is unordered, but emitted artifacts and order-sensitive comparators
-    /// must see the original bytes).
-    fn rename(value: &mut Value) {
-        match value {
-            Value::Object(obj) => {
-                if obj.contains_key("$ref") {
-                    let entries: Vec<(String, Value)> = std::mem::take(obj)
-                        .into_iter()
-                        .map(|(k, v)| {
-                            if k == "$ref" {
-                                (INSTANCE_REF_SENTINEL.to_string(), v)
-                            } else {
-                                (k, v)
-                            }
-                        })
-                        .collect();
-                    obj.extend(entries);
+    let keys: Vec<String> = obj.keys().cloned().collect();
+    for key in keys {
+        if INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+            continue;
+        }
+        let Some(child) = obj.get_mut(&key) else {
+            continue;
+        };
+        path.push(key.clone());
+        if SUBSCHEMA_KEYWORDS.contains(&key.as_str()) {
+            walk_visited_schema(
+                child,
+                false,
+                enclosing_base,
+                enclosing_doc,
+                resources,
+                carrier_registry,
+                path,
+                depth,
+            )?;
+        } else if SUBSCHEMA_ARRAY_KEYWORDS.contains(&key.as_str()) {
+            if let Value::Array(items) = child {
+                for (i, item) in items.iter_mut().enumerate() {
+                    path.push(i.to_string());
+                    walk_visited_schema(
+                        item,
+                        false,
+                        enclosing_base,
+                        enclosing_doc,
+                        resources,
+                        carrier_registry,
+                        path,
+                        depth,
+                    )?;
+                    path.pop();
                 }
-                obj.values_mut().for_each(rename);
             }
-            Value::Array(arr) => arr.iter_mut().for_each(rename),
-            _ => {}
+        } else if SUBSCHEMA_MAP_KEYWORDS.contains(&key.as_str()) {
+            if let Value::Object(map) = child {
+                let sub_keys: Vec<String> = map.keys().cloned().collect();
+                for sub_key in sub_keys {
+                    if let Some(sub_val) = map.get_mut(&sub_key) {
+                        path.push(sub_key);
+                        walk_visited_schema(
+                            sub_val,
+                            false,
+                            enclosing_base,
+                            enclosing_doc,
+                            resources,
+                            carrier_registry,
+                            path,
+                            depth,
+                        )?;
+                        path.pop();
+                    }
+                }
+            }
+        } else if matches!(child, Value::Object(_) | Value::Array(_)) {
+            dereference_unvisited(
+                child,
+                enclosing_base,
+                enclosing_doc,
+                resources,
+                carrier_registry,
+                path,
+                depth,
+            )?;
         }
+        path.pop();
     }
-
-    reject_sentinels(schema)?;
-    for_each_schema_object_mut(schema, &mut |obj| {
-        for keyword in INSTANCE_DATA_KEYWORDS {
-            if let Some(v) = obj.get_mut(*keyword) {
-                rename(v);
-            }
-        }
-    });
     Ok(())
 }
 
-/// Inverse of [`mask_instance_refs`], applied blindly: sentinels only exist
-/// where the mask put them.
-fn unmask_instance_refs(value: &mut Value) {
-    match value {
+/// Descend into a value under an unknown/custom keyword that `jsonschema`'s
+/// Draft 2020-12 `dereference` skipped. The first schema-shaped object reached
+/// is dereferenced via a `$ref` pointer into the enclosing resource so both
+/// relative external refs and root-local `#/...` pointers resolve cleanly.
+#[allow(clippy::too_many_arguments)]
+fn dereference_unvisited(
+    val: &mut Value,
+    enclosing_base: &str,
+    enclosing_doc: &Value,
+    resources: &[(String, Value)],
+    carrier_registry: &mut Option<jsonschema::Registry<'static>>,
+    path: &mut Vec<String>,
+    depth: usize,
+) -> Result<(), ResolveError> {
+    if depth >= MAX_CUSTOM_CARRIER_DEPTH {
+        return Ok(());
+    }
+    match val {
         Value::Object(obj) => {
-            if obj.contains_key(INSTANCE_REF_SENTINEL) {
-                let entries: Vec<(String, Value)> = std::mem::take(obj)
-                    .into_iter()
-                    .map(|(k, v)| {
-                        if k == INSTANCE_REF_SENTINEL {
-                            ("$ref".to_string(), v)
-                        } else {
-                            (k, v)
-                        }
-                    })
-                    .collect();
-                obj.extend(entries);
+            if is_schema_entry_point(obj) {
+                let reg = match carrier_registry {
+                    Some(reg) => reg,
+                    None => carrier_registry.insert(build_carrier_registry(
+                        enclosing_base,
+                        enclosing_doc,
+                        resources,
+                    )?),
+                };
+                let pointer = encode_pointer_fragment(path);
+                let wrapper = serde_json::json!({
+                    "$ref": format!("{enclosing_base}#{pointer}")
+                });
+                let mut deref = jsonschema::options()
+                    .with_base_uri("urn:ucp-schema:carrier-root")
+                    .with_registry(reg)
+                    .dereference(&wrapper)
+                    .map_err(|e| ResolveError::BundleError {
+                        message: format!("failed to bundle schema: {e}"),
+                    })?;
+                // A dereferenced external target may itself carry UCP custom
+                // slots, so recurse once over its unknown-keyword branches.
+                let sub_base = deref
+                    .get("$id")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.split('#').next())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(enclosing_base)
+                    .to_string();
+                dereference_custom_carriers(&mut deref, &sub_base, resources, depth + 1)?;
+                *val = deref;
+                return Ok(());
             }
-            obj.values_mut().for_each(unmask_instance_refs);
+            let keys: Vec<String> = obj.keys().cloned().collect();
+            for key in keys {
+                if INSTANCE_DATA_KEYWORDS.contains(&key.as_str()) {
+                    continue;
+                }
+                if let Some(child) = obj.get_mut(&key) {
+                    path.push(key);
+                    dereference_unvisited(
+                        child,
+                        enclosing_base,
+                        enclosing_doc,
+                        resources,
+                        carrier_registry,
+                        path,
+                        depth,
+                    )?;
+                    path.pop();
+                }
+            }
         }
-        Value::Array(arr) => arr.iter_mut().for_each(unmask_instance_refs),
+        Value::Array(items) => {
+            for (i, item) in items.iter_mut().enumerate() {
+                path.push(i.to_string());
+                dereference_unvisited(
+                    item,
+                    enclosing_base,
+                    enclosing_doc,
+                    resources,
+                    carrier_registry,
+                    path,
+                    depth,
+                )?;
+                path.pop();
+            }
+        }
         _ => {}
     }
+    Ok(())
 }
 
 /// Visit `schema` and every object reachable from it, *except* subtrees under
@@ -868,46 +1115,6 @@ pub(crate) fn for_each_schema_object(schema: &Value, f: &mut impl FnMut(&Map<Str
         }
         _ => {}
     }
-}
-
-/// `{"$ref": R, ...siblings}` → `{"allOf": [{"$ref": R}], ...siblings}`.
-///
-/// Draft 2020-12 evaluates `$ref` siblings conjunctively; upstream
-/// `dereference` replaces the carrying object with the target, dropping
-/// siblings (43 `ucp_*` annotations ride as `$ref` siblings in the UCP
-/// corpus alone). Hoisting makes the conjunction structural before
-/// dereference; `collapse_and_strip` re-merges afterwards. Only schema
-/// positions are visited: `$ref`-shaped instance data stays untouched.
-fn hoist_ref_siblings(value: &mut Value) {
-    for_each_schema_object_mut(value, &mut |obj| {
-        let has_ref = matches!(obj.get("$ref"), Some(Value::String(_)));
-        if !has_ref || obj.len() == 1 {
-            return;
-        }
-        match obj.get_mut("allOf") {
-            None => {
-                let r = obj.remove("$ref").expect("checked above");
-                obj.insert(
-                    "allOf".to_string(),
-                    Value::Array(vec![serde_json::json!({ "$ref": r })]),
-                );
-            }
-            // An authored allOf coexisting with `$ref`: the ref joins the
-            // conjunction as one more branch. Skipping it here would hand
-            // the object to upstream dereference, which replaces it wholesale
-            // and silently drops colliding use-site constraints.
-            Some(Value::Array(_)) => {
-                let r = obj.remove("$ref").expect("checked above");
-                let Some(Value::Array(branches)) = obj.get_mut("allOf") else {
-                    unreachable!("matched above");
-                };
-                branches.push(serde_json::json!({ "$ref": r }));
-            }
-            // Malformed allOf (not an array): leave untouched for the
-            // validator to reject.
-            Some(_) => {}
-        }
-    });
 }
 
 /// Post-dereference cleanup, one guided walk over schema positions:

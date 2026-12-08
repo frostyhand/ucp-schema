@@ -931,12 +931,13 @@ fn duplicate_canonical_id_claims_error() {
     );
 }
 
-/// The masking sentinel is reserved everywhere: a schema key with that name
-/// would otherwise be silently rewritten to `$ref` by the final unmask.
+/// Upstream `jsonschema` >= 0.65 skips instance-data keywords natively, so no
+/// masking sentinel is needed and ordinary member names like
+/// `__ucp_instance_ref__` are allowed without reservation.
 #[test]
-fn sentinel_member_name_is_rejected_anywhere() {
+fn formerly_reserved_sentinel_member_name_is_allowed() {
     let dir = TempSchemaDir::new();
-    let path = dir.write_json(
+    dir.write_json(
         "schema.json",
         &json!({
             "type": "object",
@@ -946,9 +947,70 @@ fn sentinel_member_name_is_rejected_anywhere() {
         }),
     );
 
-    let mut schema = load_schema(&path).unwrap();
-    let err = bundle_refs(&mut schema, path.parent().unwrap()).unwrap_err();
-    assert!(err.to_string().contains("reserved member name"));
+    let bundled = bundle(&dir, "schema.json");
+    assert!(oracle_is_valid(
+        &bundled,
+        &json!({ "__ucp_instance_ref__": "ok" })
+    ));
+    assert!(!oracle_is_valid(
+        &bundled,
+        &json!({ "__ucp_instance_ref__": 123 })
+    ));
+}
+
+/// Nested custom UCP carriers (e.g. `embedded.methods.<m>.result.schema`) and
+/// root-local `#/$defs/...` refs inside custom carriers must both materialize
+/// cleanly under upstream Draft 2020-12 `dereference`.
+#[test]
+fn nested_custom_carriers_and_local_refs_bundle() {
+    let dir = TempSchemaDir::new();
+    dir.write_json(
+        "leaf.json",
+        &json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/leaf.json",
+            "type": "integer",
+            "minimum": 1
+        }),
+    );
+    dir.write_json(
+        "transport.json",
+        &json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.test/transport.json",
+            "$defs": {
+                "token": { "type": "string", "minLength": 2 },
+                "dev.example.capability": {
+                    "local_carrier": { "$ref": "#/$defs/token", "description": "local" }
+                }
+            },
+            "embedded": {
+                "methods": {
+                    "create": {
+                        "result": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {
+                                    "count": { "$ref": "leaf.json" }
+                                },
+                                "required": ["count"]
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+    );
+
+    let bundled = bundle(&dir, "transport.json");
+    let local_carrier = &bundled["$defs"]["dev.example.capability"]["local_carrier"];
+    assert_eq!(local_carrier["type"], json!("string"));
+    assert_eq!(local_carrier["minLength"], json!(2));
+    assert_eq!(local_carrier["description"], json!("local"));
+
+    let method_schema = &bundled["embedded"]["methods"]["create"]["result"]["schema"];
+    assert!(oracle_is_valid(method_schema, &json!({ "count": 3 })));
+    assert!(!oracle_is_valid(method_schema, &json!({ "count": 0 })));
 }
 
 // ---------------------------------------------------------------------------

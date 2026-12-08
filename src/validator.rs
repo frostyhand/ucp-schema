@@ -454,4 +454,46 @@ mod tests {
             );
         }
     }
+
+    // `jsonschema` must stay built with `default-features = false` so
+    // compilation cannot silently perform `file://` or HTTP retrieval behind
+    // UcpRetriever, `namespace::validate_binding`, or `--no-default-features`.
+    #[test]
+    fn validate_rejects_unbundled_file_ref() {
+        let mut temp = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut temp, br#"{"type":"string"}"#).unwrap();
+        let file_uri = url::Url::from_file_path(temp.path()).unwrap().to_string();
+        let schema = json!({ "$ref": file_uri });
+
+        let err = validate_against_schema(&schema, &json!("ok")).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ValidateError::Resolve(ResolveError::InvalidSchema { .. })
+            ),
+            "expected InvalidSchema when resolving unbundled file:// ref, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_unbundled_http_ref() {
+        let mut server = mockito::Server::new();
+        let mock = server
+            .mock("GET", "/secret.json")
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"type":"string"}"#)
+            .expect(0)
+            .create();
+        let schema = json!({ "$ref": format!("{}/secret.json", server.url()) });
+
+        let err = validate_against_schema(&schema, &json!("ok")).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ValidateError::Resolve(ResolveError::InvalidSchema { .. })
+            ),
+            "expected InvalidSchema when resolving unbundled http:// ref, got {err:?}"
+        );
+        mock.assert();
+    }
 }
